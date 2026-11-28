@@ -23,9 +23,43 @@ const CLIENT_ID='167404728411-nf87rmhsuiebfr5todjcmvdtcsdhbs66.apps.googleuserco
 const SCOPE='https://www.googleapis.com/auth/calendar.events.readonly';
 let records=[],active='all',tokenClient=null,accessToken=null,calendarEvents=[],excelLoaded=false;const $=id=>document.getElementById(id);
 $('file').addEventListener('change',e=>{const f=e.target.files[0];$('analyze').disabled=!f;$('fileinfo').textContent=f?`${f.name} · ${(f.size/1024).toFixed(1)} KB`:''});
-function parseDate(s,baseYear){if(s instanceof Date&&!isNaN(s))return new Date(s.getFullYear(),s.getMonth(),s.getDate());let v=String(s??'');let m=v.match(/(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/);if(m){let y=+m[3];if(y<100)y+=2000;return new Date(y,+m[2]-1,+m[1]);}m=v.match(/(\d{1,2})\s+(gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*\s*(\d{4})?/i);if(m){let months={gen:0,feb:1,mar:2,apr:3,mag:4,giu:5,lug:6,ago:7,set:8,ott:9,nov:10,dic:11};return new Date(+(m[3]||baseYear),months[m[2].toLowerCase().slice(0,3)],+m[1]);}return null;}
+function parseDate(s,baseYear){
+ if(s instanceof Date&&!isNaN(s))return new Date(s.getFullYear(),s.getMonth(),s.getDate());
+ let v=String(s??'').replace(/\u00a0/g,' ').trim(),m;
+ // Date abbreviate DD/MM or DD/MM/YYYY, common in rim app notes.
+ m=v.match(/\b(\d{1,2})[\/.-](\d{1,2})(?:[\/.-](\d{2,4}))?\b/);
+ if(m){let y=m[3]?+m[3]:+(baseYear||new Date().getFullYear());if(y<100)y+=2000;let d=new Date(y,+m[2]-1,+m[1]);if(d.getFullYear()!==y||d.getMonth()!==+m[2]-1||d.getDate()!==+m[1])return null;return d;}
+ m=v.match(/\b(\d{1,2})\s+(gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*\s*(\d{4})?/i);
+ if(m){let months={gen:0,feb:1,mar:2,apr:3,mag:4,giu:5,lug:6,ago:7,set:8,ott:9,nov:10,dic:11};let y=+(m[3]||baseYear||new Date().getFullYear());return new Date(y,months[m[2].toLowerCase().slice(0,3)],+m[1]);}
+ return null;
+}
 function fmt(d){return d?d.toLocaleDateString('it-IT'):''}function dayKey(d){return d?`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`:''}
-function extractAppointment(history,year){const lines=String(history||'').split(/\r?\n/);for(const line of lines){if(!/(rim\s*app|rimodulat|rim\.\s*app|appuntamento\s+in\s+data)/i.test(line))continue;let q=line.match(/[“"]([^”"]+)[”"]/);let txt=q?q[1]:line;let target=txt;if(!q){let m=txt.match(/(?:rim\s*app(?:untamento)?|rimodulat\w*\s+al|appuntamento\s+in\s+data)\s*(?:al|in\s+data)?\s*(.*)$/i);if(m)target=m[1];}let d=parseDate(target,year);if(d)return {date:d,text:txt,line,isRemod:/rim\s*app|rimodulat/i.test(txt)};}return null;}
+function extractAppointment(history,year){
+ const lines=String(history||'').replace(/\u00a0/g,' ').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+ const parseLine=(line,kind)=>{
+   // The history starts with the registration timestamp (e.g. 27 nov 2026).
+   const stamp=parseDate(line,year);const lineYear=stamp?.getFullYear()||year||new Date().getFullYear();
+   let quoted=line.match(/[“"]([^”"]+)[”"]/);let txt=quoted?quoted[1]:line;
+   let target='';
+   if(kind==='remod'){
+     let m=txt.match(/(?:rim\s*app(?:untamento)?|rimodulat\w*)\s*(?:al|in\s+data)?\s*(.*)$/i);
+     if(m)target=m[1];
+   }else{
+     let m=txt.match(/appuntamento\s+in\s+data\s*(.*)$/i);if(m)target=m[1];
+   }
+   let d=parseDate(target,lineYear);
+   // If a yearless target is many months before its log timestamp, it belongs to next year.
+   if(d&& !/\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}/.test(target) && stamp && d<stamp && (stamp-d)>180*86400000)d=new Date(d.getFullYear()+1,d.getMonth(),d.getDate());
+   if(!d)return null;
+   return {date:d,text:txt,line,isRemod:kind==='remod'};
+ };
+ // Rimodulazioni esplicite prevalgono sempre sulla data appuntamento originaria.
+ // La cronologia del gestionale è ordinata dalla più recente alla più vecchia.
+ for(const line of lines){if(/rim\s*app|rimodulat/i.test(line)){let a=parseLine(line,'remod');if(a)return a;}}
+ // Solo in assenza di rimodulazioni si usa l'ultimo appuntamento registrato.
+ for(const line of lines){if(/appuntamento\s+in\s+data/i.test(line)){let a=parseLine(line,'appointment');if(a)return a;}}
+ return null;
+}
 function run(){let f=$('file').files[0];if(!f)return;let reader=new FileReader();reader.onload=e=>{try{let wb=XLSX.read(e.target.result,{type:'array',cellDates:false});let ws=wb.Sheets[wb.SheetNames[0]],data=XLSX.utils.sheet_to_json(ws,{defval:''});if(!data.length)throw Error('Il foglio non contiene righe.');let keys=Object.keys(data[0]);let find=k=>keys.find(x=>x.toLowerCase()===k.toLowerCase());let c={odl:find('codiceOdl'),date:find('dataAppuntamento'),status:find('stato'),tech:find('install'),history:find('cronologia')};if(!c.odl||!c.history||!c.date)throw Error('Non trovo le colonne codiceOdl, dataAppuntamento e cronologia.');records=data.map(r=>{let original=parseDate(r[c.date],new Date().getFullYear());let ap=extractAppointment(r[c.history],original?.getFullYear()||new Date().getFullYear());let effective=ap?.date||original;let today=new Date();today.setHours(0,0,0,0);let open=!/chius|complet|annull/i.test(String(r[c.status]));let issues=[];if(open&&effective&&effective<today)issues.push('Data appuntamento superata: verificare lo stato della commessa');return {odl:String(r[c.odl]??'').trim(),status:r[c.status],original,effective,tech:r[c.tech]||'',ap,issues,open,calendar:[],priority:'ok'};});excelLoaded=true;$('total').textContent=records.length;$('highn').textContent=records.filter(r=>r.issues.length).length;$('medn').textContent='0';$('remod').textContent=records.filter(r=>r.ap?.isRemod).length;$('results').classList.remove('hidden');$('export').disabled=false;$('compare').disabled=!accessToken;render();setStatus('Excel analizzato correttamente. Ora collega Google Calendar e premi “Confronta con Excel”.');}catch(err){alert('Errore: '+err.message)}};reader.readAsArrayBuffer(f)}
 function setStatus(t,type=''){let el=$('calstatus');el.textContent=t;el.className='status '+type;}
 function initOAuth(){if(!window.google?.accounts?.oauth2){setStatus('Il servizio di accesso Google non è ancora pronto. Attendi qualche secondo e riprova.','warn');return false;}tokenClient=google.accounts.oauth2.initTokenClient({client_id:CLIENT_ID,scope:SCOPE,callback:async(resp)=>{if(resp.error){setStatus('Accesso Google non riuscito: '+resp.error,'error');return;}accessToken=resp.access_token;$('calendarstate').textContent='Google Calendar collegato';$('compare').disabled=!excelLoaded;setStatus('Account collegato. Premi “Confronta con Excel” per leggere gli appuntamenti.');}});return true;}
